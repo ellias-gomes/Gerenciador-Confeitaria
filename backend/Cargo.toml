@@ -29,7 +29,6 @@ jsonwebtoken = "9"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 rand = "0.8"
-if-addrs = "0.13"
 
 [dev-dependencies]
 http-body-util = "0.1"

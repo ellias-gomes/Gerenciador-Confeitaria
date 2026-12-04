@@ -1,22 +1,24 @@
-use std::net::{IpAddr, SocketAddr};
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 
 use confeitaria_backend::config::database::init_database;
 use confeitaria_backend::config::env::Env;
 use confeitaria_backend::create_app;
 
 fn get_lan_addresses() -> Vec<String> {
-    let Ok(ifaces) = if_addrs::get_if_addrs() else {
-        return vec![];
-    };
     let mut ips = Vec::new();
-    for iface in ifaces {
-        if iface.is_loopback() {
-            continue;
-        }
-        if let IpAddr::V4(v4) = iface.ip() {
-            let ip_str = v4.to_string();
-            if !ips.contains(&ip_str) {
-                ips.push(ip_str);
+    for target in ["192.168.1.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
+                    let ip = v4.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        let s = ip.to_string();
+                        if !ips.contains(&s) {
+                            ips.push(s);
+                        }
+                    }
+                }
             }
         }
     }
@@ -101,6 +103,7 @@ async fn main() {
     println!("  Banco SQLite: {db_path}");
     println!("======================================================");
     println!();
+    let _ = std::io::stdout().flush();
 
     if let Err(err) = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
