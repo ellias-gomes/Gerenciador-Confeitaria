@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
 
 use chrono::{Duration, Utc};
-use r2d2::{CustomizeConnection, Pool};
-use r2d2_sqlite::SqliteConnectionManager;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -14,25 +14,129 @@ use crate::models::{
     SimulationRow, TeamRow, UserRow,
 };
 
-pub type DbPool = Pool<SqliteConnectionManager>;
-pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
-
-#[derive(Debug)]
-struct SqliteCustomizer {
+struct PoolInner {
+    conns: Vec<Connection>,
+    total_created: usize,
+    max_size: usize,
     is_memory: bool,
+    path: String,
 }
 
-impl CustomizeConnection<Connection, rusqlite::Error> for SqliteCustomizer {
-    fn on_acquire(&self, conn: &mut Connection) -> Result<(), rusqlite::Error> {
-        if !self.is_memory {
-            conn.pragma_update(None, "journal_mode", "WAL")?;
-            conn.pragma_update(None, "synchronous", "NORMAL")?;
+#[derive(Clone)]
+pub struct DbPool {
+    inner: Arc<(Mutex<PoolInner>, Condvar)>,
+}
+
+pub struct DbConn {
+    conn: Option<Connection>,
+    pool: DbPool,
+}
+
+impl Deref for DbConn {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("DbConn already returned")
+    }
+}
+
+impl DerefMut for DbConn {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("DbConn already returned")
+    }
+}
+
+impl Drop for DbConn {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let (lock, cvar) = &*self.pool.inner;
+            if let Ok(mut guard) = lock.lock() {
+                guard.conns.push(conn);
+                cvar.notify_one();
+            }
         }
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
-        conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.pragma_update(None, "cache_size", -16000)?;
-        Ok(())
+    }
+}
+
+fn configure_sqlite_conn(conn: &Connection, is_memory: bool) -> rusqlite::Result<()> {
+    if !is_memory {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+    }
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", -16000)?;
+    Ok(())
+}
+
+impl DbPool {
+    fn open_new(path: &str, is_memory: bool) -> Result<Connection, String> {
+        let conn = if is_memory {
+            Connection::open_in_memory()
+        } else {
+            Connection::open(path)
+        }
+        .map_err(|e| format!("Falha ao abrir conexão SQLite: {e}"))?;
+        configure_sqlite_conn(&conn, is_memory)
+            .map_err(|e| format!("Falha ao configurar SQLite: {e}"))?;
+        Ok(conn)
+    }
+
+    pub fn new(path: &str, is_memory: bool, max_size: usize) -> Result<Self, String> {
+        let initial = Self::open_new(path, is_memory)?;
+        Ok(Self {
+            inner: Arc::new((
+                Mutex::new(PoolInner {
+                    conns: vec![initial],
+                    total_created: 1,
+                    max_size: max_size.max(1),
+                    is_memory,
+                    path: path.to_string(),
+                }),
+                Condvar::new(),
+            )),
+        })
+    }
+
+    pub fn get(&self) -> Result<DbConn, crate::error::AppError> {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| crate::error::AppError::internal("Pool SQLite corrompido"))?;
+
+        loop {
+            if let Some(conn) = guard.conns.pop() {
+                return Ok(DbConn {
+                    conn: Some(conn),
+                    pool: self.clone(),
+                });
+            }
+            if guard.total_created < guard.max_size {
+                guard.total_created += 1;
+                let path = guard.path.clone();
+                let is_memory = guard.is_memory;
+                drop(guard);
+
+                match Self::open_new(&path, is_memory) {
+                    Ok(conn) => {
+                        return Ok(DbConn {
+                            conn: Some(conn),
+                            pool: self.clone(),
+                        });
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = lock.lock() {
+                            g.total_created = g.total_created.saturating_sub(1);
+                            cvar.notify_one();
+                        }
+                        return Err(crate::error::AppError::internal(e));
+                    }
+                }
+            }
+            guard = cvar
+                .wait(guard)
+                .map_err(|_| crate::error::AppError::internal("Pool SQLite corrompido"))?;
+        }
     }
 }
 
@@ -809,22 +913,13 @@ pub fn init_database(
         }
     }
 
-    let manager = if is_memory {
-        SqliteConnectionManager::memory()
-    } else {
-        SqliteConnectionManager::file(target_path)
-    };
-
-    let pool = Pool::builder()
-        .max_size(if is_memory { 1 } else { 16 })
-        .connection_customizer(Box::new(SqliteCustomizer { is_memory }))
-        .build(manager)
-        .map_err(|e| format!("Falha ao inicializar pool SQLite: {e}"))?;
+    let max_size = if is_memory { 1 } else { 16 };
+    let pool = DbPool::new(target_path, is_memory, max_size)?;
 
     {
         let conn = pool
             .get()
-            .map_err(|e| format!("Falha ao abrir conexão SQLite: {e}"))?;
+            .map_err(|e| format!("Falha ao abrir conexão SQLite: {}", e.message))?;
         create_schema(&conn).map_err(|e| format!("Falha ao criar schema SQLite: {e}"))?;
         migrate_schema(&conn, env).map_err(|e| format!("Falha na migração SQLite: {e}"))?;
         seed_defaults(&conn, env, seed_demo_data)
