@@ -16,6 +16,8 @@ uploads/
 # Dependências e builds
 node_modules/
 **/node_modules/
+target/
+**/target/
 dist/
 **/dist/
 build/

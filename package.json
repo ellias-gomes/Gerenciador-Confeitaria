@@ -1,15 +1,17 @@
 {
   "name": "gerenciador-confeitaria",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Sistema de gerenciamento para confeitaria artesanal (Web + Android sincronizados)",
+  "description": "Sistema de gerenciamento para confeitaria artesanal (Backend Rust + Web/PWA + Android sincronizados)",
   "scripts": {
-    "install:all": "npm install --prefix backend && npm install --prefix frontend",
-    "build": "npm run build --prefix frontend",
-    "start": "node backend/src/server.js",
-    "dev:backend": "node --watch backend/src/server.js",
+    "install:all": "npm install --prefix frontend",
+    "build:backend": "cargo build --release --manifest-path backend/Cargo.toml",
+    "build:frontend": "npm run build --prefix frontend",
+    "build": "npm run build:backend && npm run build:frontend",
+    "start": "backend/target/release/confeitaria-backend",
+    "dev:backend": "cargo run --manifest-path backend/Cargo.toml",
     "dev:frontend": "npm run dev --prefix frontend",
-    "test": "node --test backend/tests/*.test.js",
+    "test": "cargo test --manifest-path backend/Cargo.toml",
     "android:sync": "cd frontend && npm run build && npx cap sync android"
   }
 }

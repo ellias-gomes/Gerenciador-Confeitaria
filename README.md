@@ -40,7 +40,7 @@ gerenciador_confeitaria/
 ├── PLANEJAMENTO.md       # Pesquisa de mercado (Sebrae) e arquitetura do sistema
 ├── README.md             # Documentação completa
 ├── iniciar.sh            # Script de inicialização com porta configurável
-├── backend/              # API REST + SSE (Node.js, Express, SQLite)
+├── backend/              # API REST + SSE em Rust (Axum, Tokio, SQLite nativo)
 ├── frontend/             # Interface Web responsiva + PWA (React, Vite, Tailwind)
 └── frontend/android/     # Projeto nativo Android gerado com Capacitor
 ```

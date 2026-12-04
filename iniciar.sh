@@ -13,35 +13,19 @@ setup_termux_env() {
     return 0
   fi
 
-  export GYP_DEFINES="android_ndk_path="
-  if [ ! -f "$HOME/.gyp/include.gypi" ] || ! grep -q "android_ndk_path" "$HOME/.gyp/include.gypi" 2>/dev/null; then
-    mkdir -p "$HOME/.gyp"
-    echo '{"variables":{"android_ndk_path":""}}' > "$HOME/.gyp/include.gypi"
-  fi
-
   if command -v pkg >/dev/null 2>&1; then
-    local need_update=0
     local pkgs=()
-
+    if ! command -v cargo >/dev/null 2>&1; then
+      pkgs+=("rust")
+    fi
     if ! command -v node >/dev/null 2>&1; then
       pkgs+=("nodejs-lts")
-    else
-      local node_major
-      node_major=$(node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo "0")
-      if [ "$node_major" -ge 25 ] && ! node -e "require('./backend/node_modules/better-sqlite3')" >/dev/null 2>&1; then
-        echo "[info] Node.js v${node_major} detectado no Termux; ajustando para nodejs-lts para compatibilidade com SQLite..."
-        pkgs+=("nodejs-lts")
-      fi
     fi
-
-    for cmd in python clang make pkg-config; do
+    for cmd in clang make pkg-config; do
       if ! command -v "$cmd" >/dev/null 2>&1; then
         pkgs+=("$cmd")
       fi
     done
-    if ! command -v ld >/dev/null 2>&1; then
-      pkgs+=("binutils")
-    fi
 
     if [ "${#pkgs[@]}" -gt 0 ]; then
       echo "[info] Preparando ferramentas Termux (${pkgs[*]})..."
@@ -57,8 +41,15 @@ setup_termux_env
 if [ ! -f ".env" ]; then
   if [ -f ".env.example" ]; then
     cp .env.example .env
-    if command -v node >/dev/null 2>&1; then
+    RANDOM_SECRET=""
+    if command -v openssl >/dev/null 2>&1; then
+      RANDOM_SECRET=$(openssl rand -hex 48)
+    elif command -v node >/dev/null 2>&1; then
       RANDOM_SECRET=$(node -e "console.log(require('crypto').randomBytes(48).toString('hex'))")
+    elif [ -r /dev/urandom ]; then
+      RANDOM_SECRET=$(od -An -tx1 -N48 /dev/urandom | tr -d ' \n')
+    fi
+    if [ -n "$RANDOM_SECRET" ]; then
       sed -i "s|JWT_SECRET=.*|JWT_SECRET=${RANDOM_SECRET}|" .env
     fi
     chmod 600 .env
@@ -82,9 +73,25 @@ if ! [[ "$PORT_ARG" =~ ^[0-9]+$ ]] || [ "$PORT_ARG" -lt 1 ] || [ "$PORT_ARG" -gt
   exit 1
 fi
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "[erro] Node.js não encontrado. Instale o Node.js 18+ para executar o sistema."
-  exit 1
+BACKEND_BIN="backend/target/release/confeitaria-backend"
+
+needs_rust_build() {
+  [ "$FORCE_BUILD" = "--build" ] && return 0
+  [ ! -x "$BACKEND_BIN" ] && return 0
+  [ "backend/Cargo.toml" -nt "$BACKEND_BIN" ] && return 0
+  if find backend/src -type f -newer "$BACKEND_BIN" -print -quit 2>/dev/null | grep -q .; then
+    return 0
+  fi
+  return 1
+}
+
+if needs_rust_build; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "[erro] Rust/Cargo não encontrado. Instale via https://rustup.rs para compilar o backend."
+    exit 1
+  fi
+  echo "[info] Compilando backend Rust (modo release otimizado)..."
+  cargo build --release --manifest-path backend/Cargo.toml
 fi
 
 needs_npm_install() {
@@ -96,29 +103,20 @@ needs_npm_install() {
   return 1
 }
 
-if needs_npm_install "backend"; then
-  echo "[info] Instalando dependências do backend..."
-  npm install --prefix backend
-fi
-
-# Garante que o binário nativo do better-sqlite3 está compilado e carregável
-if ! node -e "require('./backend/node_modules/better-sqlite3')" >/dev/null 2>&1; then
-  echo "[info] Compilando módulo nativo SQLite (better-sqlite3)..."
-  npm --prefix backend install-scripts approve better-sqlite3 >/dev/null 2>&1 || true
-  npm --prefix backend rebuild better-sqlite3
-fi
-
-# Garante uso de rollup/esbuild em WASM (evita Segmentation fault no Termux/Android)
-if needs_npm_install "frontend" || compgen -G "frontend/node_modules/@rollup/rollup-*" >/dev/null || [ -d "frontend/node_modules/@esbuild" ]; then
-  echo "[info] Instalando dependências do frontend..."
-  rm -rf frontend/node_modules/@rollup/rollup-* frontend/node_modules/@esbuild
-  npm install --prefix frontend
-fi
-
 if [ ! -f "frontend/dist/index.html" ] || [ "$FORCE_BUILD" = "--build" ]; then
+  if ! command -v npm >/dev/null 2>&1; then
+    echo "[erro] Node.js/npm não encontrado para compilar a interface Web."
+    exit 1
+  fi
+  # Garante uso de rollup/esbuild em WASM (evita Segmentation fault no Termux/Android)
+  if needs_npm_install "frontend" || compgen -G "frontend/node_modules/@rollup/rollup-*" >/dev/null || [ -d "frontend/node_modules/@esbuild" ]; then
+    echo "[info] Instalando dependências do frontend..."
+    rm -rf frontend/node_modules/@rollup/rollup-* frontend/node_modules/@esbuild
+    npm install --prefix frontend
+  fi
   echo "[info] Compilando interface Web..."
   npm run build --prefix frontend
 fi
 
-echo "[info] Iniciando servidor na porta ${PORT_ARG}..."
-exec node backend/src/server.js "$PORT_ARG"
+echo "[info] Iniciando servidor Rust na porta ${PORT_ARG}..."
+exec "./${BACKEND_BIN}" "$PORT_ARG"
